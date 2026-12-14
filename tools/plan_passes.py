@@ -159,6 +159,10 @@ def create(args):
                                                                              "stack": "01-link-check.ycs",
                                                                              "processor": "realtime"}},
                                predecessors=[{"itemId": aos_item["id"], "startCondition": "ON_SUCCESS"}])
+        # ダンプと並行して要求を1件 Queues へ。運用者の承認は従来どおり必要 (#48)。
+        save_item(args, type="ACTIVITY", name=f"ミッション要求 {n}", duration="15s", tags=["procedure"],
+                  autoStart=True, activityDefinition=script_activity("", "release_requests.py"),
+                  predecessors=[{"itemId": check_item["id"], "startCondition": "ON_SUCCESS"}])
         # 通信が確かめられたら、パスの外の間に記録したデータを降ろす (#56)
         save_item(args, type="ACTIVITY", name=f"ダンプ {n}", duration="60s", tags=["procedure"], autoStart=True,
                   activityDefinition=script_activity("", "dump_recorder.py"),
