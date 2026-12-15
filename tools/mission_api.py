@@ -6,8 +6,9 @@
 
 API:
     POST /requests   {"color": "CYAN", "duration": 60, "requester": "A社"}
-                     → 検査して SET_LAMP のコマンドにし、YAMCS へ送る。コマンドは Queues で運用者の承認を待つ。
-                       衛星が SAFE のとき、ペイロードの電源が切れているとき、テレメトリが届いていないときは断る
+                     → 検査して計画済みで保存する。
+                       最新のテレメトリで SAFE またはペイロード電源 OFF と判明したときは断る。パス外は受け付ける
+    POST /requests:release  通信の確認後に計画済みを1件 Queues に入れる
     GET  /requests   要求の一覧 (新しい順)。状態は YAMCS のコマンドの履歴から作る
     GET  /health     サービスが動いているか
 
@@ -20,6 +21,7 @@ import argparse
 import datetime
 import json
 import pathlib
+import os
 import threading
 import urllib.error
 import urllib.parse
@@ -55,7 +57,20 @@ def load_requests():
     if not LOG.exists():
         return []
     with LOG.open(encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+        records = {}
+        for line in f:
+            if line.strip():
+                record = json.loads(line)
+                records[record["id"]] = record
+        return list(records.values())
+
+
+def save_request(record):
+    LOG.parent.mkdir(exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 # --- 要求の検査 -----------------------------------------------------------------
@@ -77,17 +92,23 @@ def validate(body):
     return color, duration, requester
 
 
-def check_satellite(args):
+def check_satellite(args, releasing=False):
     """衛星の今の状態で、要求を受けられるかを確かめる"""
     try:
         mode = yamcs(args, f"/processors/{args.instance}/realtime/parameters/M5Sat/Bus/Mode")
     except urllib.error.URLError:
         raise Rejected("管制局 (YAMCS) につながりません")
     if mode.get("acquisitionStatus") != "ACQUIRED":
-        raise Rejected("いまは衛星と通信できません (テレメトリが届いていない)。次のパスで要求してください")
+        if releasing:
+            raise Rejected("テレメトリが届いていないため、計画済みのまま保留します")
+        return  # パス外では古い状態から SAFE や電源を判断しない
     if mode.get("engValue", {}).get("stringValue") == "SAFE":
         raise Rejected("衛星は SAFE (異常からの退避中) なので、ミッション要求は受けられません")
     power = yamcs(args, f"/processors/{args.instance}/realtime/parameters/M5Sat/Bus/PayloadPower")
+    if power.get("acquisitionStatus") != "ACQUIRED":
+        if releasing:
+            raise Rejected("ペイロードの状態が不明なため、計画済みのまま保留します")
+        return
     if not power.get("engValue", {}).get("booleanValue"):
         raise Rejected("いまはペイロード (ランプ) の電源が切れているので、要求は受けられません")
 
@@ -96,20 +117,53 @@ def submit(args, body):
     color, duration, requester = validate(body)
     check_satellite(args)
     with lock:
-        number = len(load_requests()) + 1
-        comment = f"ミッション要求 #{number} ({requester})"
+        number = max((r["id"] for r in load_requests()), default=0) + 1
+        record = {"id": number, "time": now_iso(), "requester": requester, "color": color,
+                  "duration": duration, "state": "PLANNED"}
+        save_request(record)
+    return record
+
+
+def release(args):
+    """先着順に1件発行する。応答不明の要求は自動再発行しない。"""
+    with lock:
+        records = load_requests()
+        for record in records:
+            status, _ = status_of(args, record)
+            if status in ("承認待ち", "承認済み", "送信済み", "要確認", "不明"):
+                raise Rejected(f"要求 #{record['id']} が未完了です。Queues と履歴を確認してください")
+        record = next((r for r in records if r.get("state") == "PLANNED"), None)
+        if record is None:
+            return {"released": 0, "message": "計画済みの要求はありません"}
+        check_satellite(args, releasing=True)
+        # POST 前に保存。途中終了や応答消失のあとに同じコマンドを再発行しない。
+        record = {**record, "state": "ISSUING"}
+        save_request(record)
         try:
             issued = yamcs(args, f"/processors/{args.instance}/realtime/commands{COMMAND}",
-                           {"args": {"Color": color, "Duration": duration}, "comment": comment})
-        except urllib.error.HTTPError as e:
-            detail = json.loads(e.read() or b"{}").get("msg", str(e))
-            raise Rejected(f"管制局 (YAMCS) がコマンドを受け付けませんでした: {detail}")
-        record = {"id": number, "time": now_iso(), "requester": requester, "color": color, "duration": duration,
-                  "commandId": issued.get("id")}
-        LOG.parent.mkdir(exist_ok=True)
-        with LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return record
+                           {"args": {"Color": record["color"], "Duration": record["duration"]},
+                            "comment": f"ミッション要求 #{record['id']} ({record['requester']})"})
+            if not issued.get("id"):
+                raise ValueError("応答に commandId がありません")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            raise Rejected(f"要求 #{record['id']} の発行結果は要確認です。Queues と履歴を確認してください") from e
+        record = {**record, "state": "RELEASED", "commandId": issued["id"], "releasedAt": now_iso()}
+        save_request(record)
+        return {"released": 1, "id": record["id"], "message": "Queues で運用者の承認を待っています"}
+
+
+def next_pass(args):
+    query = urllib.parse.urlencode({"source": "rdb", "limit": 500})
+    try:
+        items = yamcs(args, f"/timeline/{args.instance}/items?{query}").get("items", [])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        starts = [datetime.datetime.fromisoformat(i["start"].replace("Z", "+00:00"))
+                  for i in items if "pass-plan" in i.get("tags", []) and "pass" in i.get("tags", [])
+                  and i.get("start")]
+        future = [t for t in starts if t > now]
+        return min(future).isoformat(timespec="milliseconds").replace("+00:00", "Z") if future else None
+    except (urllib.error.URLError, TimeoutError):
+        return None
 
 
 # --- 要求の状態 -----------------------------------------------------------------
@@ -124,6 +178,10 @@ def attr(command, name):
 def status_of(args, record):
     """YAMCS のコマンドの履歴から、要求の状態を作る"""
     command_id = record.get("commandId")
+    if record.get("state") == "PLANNED":
+        return "計画済み", "次のパスで通信を確認してから Queues に入れます"
+    if record.get("state") == "ISSUING":
+        return "要確認", "発行結果が不明です。Queues と履歴を確認してください (自動再発行しません)"
     if not command_id:
         return "不明", ""
     quoted = urllib.parse.quote(command_id, safe="")
@@ -150,9 +208,13 @@ def status_of(args, record):
 
 def list_requests(args):
     rows = []
-    for record in reversed(load_requests()[-50:]):
+    upcoming = next_pass(args)
+    with lock:
+        records = load_requests()[-50:]
+    for record in reversed(records):
         status, message = status_of(args, record)
-        rows.append({**record, "status": status, "message": message})
+        rows.append({**record, "status": status, "message": message,
+                     "nextPass": upcoming if record.get("state") == "PLANNED" else None})
     return rows
 
 
@@ -187,21 +249,30 @@ def make_handler(args):
                 self.send_json(404, {"error": "not found"})
 
         def do_POST(self):
-            if urllib.parse.urlparse(self.path).path != "/requests":
+            path = urllib.parse.urlparse(self.path).path
+            if path not in ("/requests", "/requests:release"):
                 self.send_json(404, {"error": "not found"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise Rejected("要求は JSON オブジェクトで送ってください")
+                if path == "/requests:release":
+                    self.send_json(200, release(args))
+                    return
                 record = submit(args, body)
             except json.JSONDecodeError:
                 self.send_json(400, {"accepted": False, "message": "要求の形 (JSON) が正しくありません"})
+                return
+            except (urllib.error.URLError, TimeoutError) as e:
+                self.send_json(503, {"accepted": False, "message": "管制局 (YAMCS) につながりません"})
                 return
             except Rejected as e:
                 self.send_json(400, {"accepted": False, "message": str(e)})
                 return
             self.send_json(200, {"accepted": True, "id": record["id"],
-                                 "message": f"要求 #{record['id']} を受け付けました。運用者の承認を待っています",
+                                 "message": f"要求 #{record['id']} を受け付けました。計画済みとして次のパスを待っています",
                                  **record})
 
         def log_message(self, fmt, *a):

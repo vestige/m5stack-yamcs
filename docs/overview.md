@@ -126,7 +126,7 @@ Mac の `tools/udp_receiver.py` は、地上局の中で、電波と管制局の
 
 管制局の外では、**Grafana**（http://localhost:3000）で、YAMCS に残ったテレメトリの長い期間の傾向を見られます。Grafana は見るだけで、運用は YAMCS で行います（`grafana/`、README の「Grafana」）。
 
-ペイロードの利用者は、Grafana のフォーム（利用者向けの画面）から **ミッション要求**（ランプの色と時間）を出せます。**ミッション要求サービス**（`tools/mission_api.py`）が要求を検査してコマンドにし、運用者が YAMCS の Queues で承認してから衛星へ送ります（README の「ミッション要求」）。
+ペイロードの利用者は、Grafana のフォーム（利用者向けの画面）から **ミッション要求**（ランプの色と時間）を出せます。**ミッション要求サービス**（`tools/mission_api.py`）が要求を検査して「計画済み」で保存し、次のパスの通信確認後にコマンドにします。運用者が YAMCS の Queues で承認してから衛星へ送ります（README の「ミッション要求」）。
 
 YAMCS と中継プログラムは `scripts/start.sh` でまとめて起動し、`scripts/stop.sh` で止めます。
 

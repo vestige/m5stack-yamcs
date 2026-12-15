@@ -19,7 +19,7 @@
       "id": 1,
       "type": "volkovlabs-form-panel",
       "title": "ミッション要求を出す",
-      "description": "利用者は「何をしたいか」(色と時間) だけを出す。ミッション要求サービスが検査して SET_LAMP のコマンドにし、YAMCS の Queues で運用者が承認してから衛星へ送る",
+      "description": "色と時間を要求すると計画済みで保存する。次のパスで通信確認が成功したら1件を Queues に入れ、運用者が承認してから衛星へ送る。",
       "gridPos": {
         "x": 0,
         "y": 0,
@@ -190,7 +190,7 @@
         "type": "yesoreyeram-infinity-datasource",
         "uid": "mission"
       },
-      "description": "ミッション要求サービスの GET /requests。状態は YAMCS のコマンドの履歴から作る (承認待ち → 送信済み → 実行完了)",
+      "description": "計画済み → 次のパスで Queues へ → 運用者が承認 → 衛星が実行。次のパスは Timeline の予定 (未登録・取得不能なら空欄)。",
       "gridPos": {
         "x": 8,
         "y": 0,
@@ -248,6 +248,11 @@
               "selector": "message",
               "text": "説明",
               "type": "string"
+            },
+            {
+              "selector": "nextPass",
+              "text": "次のパス (予定)",
+              "type": "timestamp"
             }
           ]
         }
@@ -296,6 +301,14 @@
                       "失敗": {
                         "color": "#F2495C",
                         "index": 5
+                      },
+                      "計画済み": {
+                        "color": "#B877D9",
+                        "index": 6
+                      },
+                      "要確認": {
+                        "color": "#FF9830",
+                        "index": 7
                       }
                     }
                   }
